@@ -1048,7 +1048,8 @@ if __name__ == '__main__':
     url = f'http://127.0.0.1:{server.server_port}'
     if args.managed:
         storage.atomic_json(DATA_DIR / 'server.json', {'url': url, 'pid': os.getpid()})
-    BACKUP = services.GitHubBackup(storage.install_home(), DATA_DIR, [('codex', CODEX / 'skills'), ('agents', Path.home() / '.agents/skills'), ('claude', CLAUDE / 'skills')])
+    BACKUP = services.GitHubBackup(storage.install_home(), DATA_DIR, [('codex', CODEX / 'skills'), ('agents', Path.home() / '.agents/skills'), ('claude', CLAUDE / 'skills')],
+                                  [('codex', CODEX / 'AGENTS.md'), ('agents', Path.home() / '.agents/AGENTS.md'), ('claude', CLAUDE / 'CLAUDE.md')])
     BACKUP.start_scheduler()
     threading.Thread(target=auto_check_loop, daemon=True, name='skill-update-check').start()
     print(f'MySkills: {url}', flush=True)

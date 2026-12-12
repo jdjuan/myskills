@@ -309,11 +309,13 @@ class GitHubBackup:
     BATCH_ENTRIES = 250
     BATCH_INLINE = 1024 * 1024
 
-    def __init__(self, home, directory, roots):
+    def __init__(self, home, directory, roots, instructions=()):
         import threading
         self.home = Path(home).resolve()
         self.directory = Path(directory).resolve()
         self.roots = {name: Path(path).expanduser().absolute() for name, path in roots}
+        # Each agent's own instruction file (AGENTS.md, CLAUDE.md), backed up beside the skills.
+        self.instructions = {name: Path(path).expanduser().absolute() for name, path in instructions}
         self.lock = threading.Lock()
         self.state_lock = threading.Lock()
         self.state = {'busy': False}
@@ -584,6 +586,22 @@ class GitHubBackup:
                         files[location] = (content, mode)
                         permissions[location] = (0o755 if mode == '100755' else 0o644) if os.name == 'nt' else path.stat().st_mode & 0o777
                 directories[:] = []
+        for origin, path in self.instructions.items():
+            # A linked instruction file points at another one; that file is backed up on its own.
+            if not path.is_file() or linked(path) or path.resolve() in seen:
+                continue
+            seen.add(path.resolve())
+            with path.open('rb') as stream:
+                content = stream.read(self.MAX_FILE + 1)
+            if len(content) > self.MAX_FILE:
+                raise ValueError('An instruction file exceeds the 20 MB backup limit. Nothing was uploaded.')
+            total += len(content)
+            if total > self.MAX_TOTAL:
+                raise ValueError('Backup exceeds 20 MB per file or 100 MB total. No backup was uploaded.')
+            location = f'instructions/{origin}/{path.name}'
+            self.safe_relative(location)
+            files[location] = (content, '100644')
+            permissions[location] = 0o644 if os.name == 'nt' else path.stat().st_mode & 0o777
         if (self.directory / 'catalog.json').exists():
             raw = (self.directory / 'catalog.json').read_bytes()
             storage.validate_catalog(json.loads(raw))
@@ -752,28 +770,41 @@ class GitHubBackup:
             base_tree = self.api(f'repos/{repository}/git/trees', {'base_tree': base_tree, 'tree': items})['sha']
         created = {'sha': base_tree}
         commit = self.api(f'repos/{repository}/git/commits',
-                          {'message': 'Back up personal skills and dashboard catalog', 'tree': created['sha'], 'parents': [head]})
+                          {'message': 'Back up personal skills, agent instructions and dashboard catalog', 'tree': created['sha'], 'parents': [head]})
         from urllib.parse import quote
         self.api(f'repos/{repository}/git/refs/heads/' + quote(branch, safe=''), {'sha': commit['sha'], 'force': False}, 'PATCH')
         config.pop('initialCommit', None)
         config.update(lastSuccess=updates.now(), commit=commit['sha'])
         self.save_config(config)
-        self.report(message='Skills and catalog backed up to your private GitHub repository.', summary=summary)
+        self.report(message='Skills, agent instructions and catalog backed up to your private GitHub repository.', summary=summary)
 
     def destination(self, relative):
         """Map a backed-up file to a personal root, refusing linked ancestors."""
         from portable import linked
         self.safe_relative(relative)
         parts = relative.split('/')
-        if len(parts) < 4 or parts[0] != 'skills' or parts[1] not in self.roots:
+        if parts[0] == 'instructions':
+            if len(parts) != 3 or parts[1] not in self.instructions or parts[2] != self.instructions[parts[1]].name:
+                raise ValueError('Unexpected file in the backup repository.')
+            target = self.instructions[parts[1]]
+        elif len(parts) < 4 or parts[0] != 'skills' or parts[1] not in self.roots:
             raise ValueError('Unexpected file in the backup repository.')
-        root = self.roots[parts[1]]
-        target = root.joinpath(*parts[2:])
+        else:
+            target = self.roots[parts[1]].joinpath(*parts[2:])
         for path in (target, *target.parents):
             if path.exists() or path.is_symlink():
                 if linked(path):
                     raise ValueError('Restore would follow a linked location. It was left unchanged.')
         return target
+
+    def instruction_restorable(self, relative):
+        """An instruction file this computer keeps as a link to another one is left as it is."""
+        from portable import linked
+        parts = relative.split('/')
+        if len(parts) != 3 or parts[1] not in self.instructions or parts[2] != self.instructions[parts[1]].name:
+            return True  # destination() refuses it.
+        target = self.instructions[parts[1]]
+        return not ((target.exists() or target.is_symlink()) and linked(target))
 
     @staticmethod
     def local_sha(path):
@@ -799,6 +830,7 @@ class GitHubBackup:
         if any(prefix + 'SKILL.md' not in entries for prefix in prefixes):
             raise ValueError('The backup is missing a skill manifest.')
         items, conflicts, total = [], [], 0
+        instruction_targets = {}
         for path, entry in entries.items():
             if path == 'backup.json':
                 continue
@@ -806,6 +838,17 @@ class GitHubBackup:
                 raise ValueError('Backup contains a linked or unsupported file.')
             if path == 'catalog.json':
                 destination = self.directory / 'catalog.json'
+            elif path.startswith('instructions/'):
+                destination = self.destination(path) if self.instruction_restorable(path) else None
+                if destination is None:
+                    continue
+                # Two agents can share one instruction file here (CODEX_HOME=~/.agents, for example).
+                shared = instruction_targets.get(os.path.normcase(str(destination.resolve())))
+                if shared is not None:
+                    if shared['sha'] != entry['sha']:
+                        raise ValueError(f'{shared["path"]} and {path} would restore different content to the same file. Nothing was restored.')
+                    continue
+                instruction_targets[os.path.normcase(str(destination.resolve()))] = {'path': path, 'sha': entry['sha']}
             else:
                 if not any(path.startswith(prefix) for prefix in prefixes):
                     raise ValueError('A backup file is outside its declared skill folder.')

@@ -525,3 +525,112 @@ class ClaudeAppSyncBackupTests(unittest.TestCase):
             self.assertIn('skills/agents/mine/SKILL.md', files)
             self.assertFalse(any('synced' in path for path in files))
             self.assertEqual(summary['skills'], 1)
+
+
+class InstructionFileBackupTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix='instruction-backup-test ')
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name).resolve()
+        skill = self.base / 'agents/skills/example'; skill.mkdir(parents=True)
+        (skill / 'SKILL.md').write_text('---\nname: example\n---\nBody', encoding='utf-8')
+        (self.base / 'agents/AGENTS.md').write_text('# My rules', encoding='utf-8')
+        (self.base / 'claude').mkdir(); (self.base / 'claude/CLAUDE.md').write_text('@~/.agents/AGENTS.md', encoding='utf-8')
+        (self.base / 'codex').mkdir()
+        self.codex_link = self.base / 'codex/AGENTS.md'
+        try:
+            self.codex_link.symlink_to(self.base / 'agents/AGENTS.md')
+        except OSError:
+            self.codex_link = None
+        self.remote = FakeGitHub()
+        self.backup = self.make(self.base)
+
+    def make(self, base, data='data'):
+        backup = services.GitHubBackup(base / 'home', base / data, [('agents', base / 'agents/skills')],
+                                       [('codex', base / 'codex/AGENTS.md'), ('agents', base / 'agents/AGENTS.md'),
+                                        ('claude', base / 'claude/CLAUDE.md')])
+        backup.api = self.remote.api
+        return backup
+
+    def test_instruction_files_are_backed_up_once_and_links_are_skipped(self):
+        self.backup.enable('skills-backup')
+        files = self.remote.files()
+        self.assertEqual(files['instructions/agents/AGENTS.md'], b'# My rules')
+        self.assertEqual(files['instructions/claude/CLAUDE.md'], b'@~/.agents/AGENTS.md')
+        self.assertNotIn('instructions/codex/AGENTS.md', files)
+        self.assertIn('skills/agents/example/SKILL.md', files)
+
+    def test_edited_instructions_are_restored_with_a_recovery_copy(self):
+        self.backup.enable('skills-backup')
+        rules = self.base / 'agents/AGENTS.md'; rules.write_text('Broken edit', encoding='utf-8')
+        self.backup.preview('skills-backup'); preview = self.backup.status()['preview']
+        self.assertIn('instructions/agents/AGENTS.md', preview['conflicts'])
+        self.backup.restore(preview['id'], overwrite=True)
+        self.assertEqual(rules.read_text(), '# My rules')
+        recovery = Path(self.backup.status()['recoveryPath']) / 'instructions/agents/AGENTS.md'
+        self.assertEqual(recovery.read_text(), 'Broken edit')
+        if self.codex_link is not None:
+            self.assertTrue(self.codex_link.is_symlink())
+
+    def test_restore_leaves_a_linked_instruction_file_alone(self):
+        if self.codex_link is None:
+            self.skipTest('Symlinks are unavailable to this user.')
+        self.codex_link.unlink(); self.codex_link.write_text('Codex rules', encoding='utf-8')
+        self.backup.enable('skills-backup')
+        self.codex_link.unlink(); self.codex_link.symlink_to(self.base / 'claude/CLAUDE.md')
+        self.backup.preview('skills-backup'); preview = self.backup.status()['preview']
+        self.backup.restore(preview['id'], overwrite=True)
+        self.assertTrue(self.codex_link.is_symlink())
+        self.assertEqual((self.base / 'claude/CLAUDE.md').read_text(), '@~/.agents/AGENTS.md')
+
+    def test_missing_instruction_file_is_restored_on_another_computer(self):
+        self.backup.enable('skills-backup')
+        other = self.base / 'second'; other.mkdir()
+        second = self.make(other)
+        second.preview('skills-backup'); second.restore(second.status()['preview']['id'])
+        self.assertEqual((other / 'agents/AGENTS.md').read_text(), '# My rules')
+        self.assertEqual((other / 'claude/CLAUDE.md').read_text(), '@~/.agents/AGENTS.md')
+
+    def test_unknown_or_nested_instruction_paths_are_refused(self):
+        self.backup.enable('skills-backup')
+        for path in ('instructions/other/AGENTS.md', 'instructions/agents/OTHER.md', 'instructions/agents/x/AGENTS.md'):
+            before = copy.deepcopy(self.remote.commits[self.remote.head])
+            self.remote.inject(path, b'bad')
+            with self.assertRaises(ValueError): self.backup.preview('skills-backup')
+            self.remote.commits[self.remote.head] = before
+
+    def test_missing_instruction_files_do_not_block_backup(self):
+        (self.base / 'claude/CLAUDE.md').unlink()
+        self.backup.enable('skills-backup')
+        files = self.remote.files()
+        self.assertIn('instructions/agents/AGENTS.md', files)
+        self.assertNotIn('instructions/claude/CLAUDE.md', files)
+
+    def test_instruction_file_over_the_limit_is_refused(self):
+        with patch.object(services.GitHubBackup, 'MAX_FILE', 4):
+            with self.assertRaises(ValueError): self.backup.collect()
+
+    def test_two_origins_sharing_one_file_with_different_content_are_refused(self):
+        # Backed up where Codex has its own AGENTS.md; restored where CODEX_HOME is ~/.agents.
+        if self.codex_link is not None:
+            self.codex_link.unlink()
+        (self.base / 'codex/AGENTS.md').write_text('Codex rules', encoding='utf-8')
+        self.backup.enable('skills-backup')
+        shared = services.GitHubBackup(self.base / 'home', self.base / 'shared-data', [('agents', self.base / 'agents/skills')],
+                                       [('codex', self.base / 'agents/AGENTS.md'), ('agents', self.base / 'agents/AGENTS.md'),
+                                        ('claude', self.base / 'claude/CLAUDE.md')])
+        shared.api = self.remote.api
+        with self.assertRaisesRegex(ValueError, 'same file'): shared.preview('skills-backup')
+        self.remote.inject('instructions/codex/AGENTS.md', b'# My rules')
+        shared.preview('skills-backup')
+        plan = storage.read_json(self.base / 'shared-data/restore-plan.json')
+        restored = [item['path'] for item in plan['items'] if item['path'].startswith('instructions/')]
+        self.assertEqual(len(restored), 2)  # One write for the shared file, one for CLAUDE.md.
+        self.assertIn('instructions/claude/CLAUDE.md', restored)
+
+    def test_unexpected_name_is_refused_even_when_the_destination_is_linked(self):
+        if self.codex_link is None:
+            self.skipTest('Symlinks are unavailable to this user.')
+        self.backup.enable('skills-backup')
+        self.remote.inject('instructions/codex/OTHER.md', b'bad')
+        with self.assertRaises(ValueError): self.backup.preview('skills-backup')
