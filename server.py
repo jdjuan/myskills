@@ -653,6 +653,7 @@ def skill_warnings(entries):
         by_name.setdefault(canonical(item['name']), []).append(item)
     for item in entries:
         item['warnings'] = []
+        item['notes'] = []
     for item in personal:
         warnings = item['warnings']
         folder, name = item['folder'], item['name']
@@ -665,9 +666,10 @@ def skill_warnings(entries):
             places = list(dict.fromkeys([*item['copies'], *others]))
             warnings.append({'kind': 'duplicate', 'message': 'The same skill name is in ' + str(len(places)) +
                              ' places; agents may load either one.', 'paths': places})
+        # A deliberate link (a shared repository, another manager's store) is not a problem: note it, don't flag it.
         for target in item.get('linkedFrom', []):
-            warnings.append({'kind': 'foreign-link', 'message': 'Linked from outside your skill folders, so another tool manages it.',
-                             'paths': [target]})
+            item['notes'].append({'kind': 'foreign-link', 'message': 'Linked from outside your skill folders, so another tool manages it.',
+                                  'paths': [target]})
     return entries
 
 

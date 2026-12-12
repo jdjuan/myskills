@@ -104,9 +104,12 @@ class HealthTests(HealthBase):
         make_skill(self.agents / 'local')
         (self.codex / 'local').symlink_to(self.agents / 'local')  # Between scanned roots: not foreign.
         before = snapshot(self.agents, self.codex, self.store.parent)
-        warning = self.warnings('teach')['foreign-link']
-        self.assertEqual(warning['paths'], [str((self.store / 'teach').resolve())])
-        self.assertNotIn('foreign-link', self.warnings('local'))
+        teach = next(item for item in server.skills() if item['name'] == 'teach')
+        self.assertEqual(teach['warnings'], [])  # Informational, never "Needs attention".
+        note = next(note for note in teach['notes'] if note['kind'] == 'foreign-link')
+        self.assertEqual(note['paths'], [str((self.store / 'teach').resolve())])
+        local = next(item for item in server.skills() if item['name'] == 'local')
+        self.assertFalse(any(note['kind'] == 'foreign-link' for note in local['notes']))
         self.assertEqual(snapshot(self.agents, self.codex, self.store.parent), before)
 
     @unittest.skipUnless(SYMLINKS, 'This system cannot create symbolic links')
